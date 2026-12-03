@@ -1775,6 +1775,7 @@ function App(){
   const[performance,setPerformance]=useState(()=>loadObj(PERF_KEY));
   const[view,setView]=useState("home");
   const[selMonth,setSelMonth]=useState(null);
+  const[selYear,setSelYear]=useState(NOW_YEAR);   // paired with selMonth — a month is only identified by both
   const[selGroup,setSelGroup]=useState(null);
   const[perfMonth,setPerfMonth]=useState(null);
   const[perfYear,setPerfYear]=useState(NOW_YEAR);
@@ -1784,6 +1785,7 @@ function App(){
   const[pdfReq,setPdfReq]=useState(null);
   const[addingMonth,setAddingMonth]=useState(false);
   const[newMonthIdx,setNewMonthIdx]=useState(NOW_MONTH);
+  const[newMonthYear,setNewMonthYear]=useState(NOW_YEAR);
   const[copyFromMonth,setCopyFromMonth]=useState("");
   const[saved,setSaved]=useState(false);
   const[restoreMsg,setRestoreMsg]=useState("");
@@ -1812,13 +1814,16 @@ function App(){
   const pulledRef=useRef(false);          // true once the first pull for this session finished
   const lastSyncContentRef=useRef(null);  // last data string we pushed or applied (loop guard)
   const localTsRef=useRef((()=>{ try{return localStorage.getItem(SYNC_TS_KEY)||null;}catch(e){return null;} })());
+  const firstStampRef=useRef(false);      // false until the mount run of the stamp effect is past
+  const appliedRemoteRef=useRef(false);   // set when a render comes from file/cloud data, not a teacher edit
 
   const snapshot=()=>({v:1,savedAt:new Date().toISOString(),groups,newcomers,portfolios,performance,teacherPct});
   const applyParsed=(parsed)=>{
     if(!parsed)return false;
     const migrate=arr=>arr.map(g=>({...g,students:(g.students||[]).map(st=>st.pid?st:{...st,pid:st.id})}));
-    if(Array.isArray(parsed)){ setGroups(migrate(parsed)); return true; }
+    if(Array.isArray(parsed)){ appliedRemoteRef.current=true; setGroups(migrate(parsed)); return true; }
     if(Array.isArray(parsed.groups)){
+      appliedRemoteRef.current=true;
       setGroups(migrate(parsed.groups));
       setNewcomers(Array.isArray(parsed.newcomers)?parsed.newcomers:[]);
       if(parsed.portfolios&&typeof parsed.portfolios==="object")setPortfolios(parsed.portfolios);
@@ -1953,9 +1958,22 @@ function App(){
     return()=>{ try{channel&&sb.removeChannel(channel);}catch(e){} };
   },[session]);
 
-  // Remember when local data last changed (used to resolve pull conflicts)
+  // Remember when the teacher last changed data on THIS device (used to resolve
+  // pull conflicts). Only genuine edits may stamp it, so two cases are skipped:
+  //
+  //  - The mount run. Nothing has changed yet, and on every browser without the
+  //    File System Access API (i.e. every phone) loadedRef is already true here,
+  //    so stamping would mark the device as "just edited" on each app open. It
+  //    would then always win the comparison in pullOnce and push its stale data
+  //    over whatever the other device had done since.
+  //  - Renders caused by data arriving from the linked file or the cloud. Those
+  //    are not local edits; pullOnce sets localTsRef to the remote timestamp
+  //    itself, and stamping here would push it back ahead of the cloud.
   useEffect(()=>{
-    if(!loadedRef.current)return;
+    const fromRemote=appliedRemoteRef.current;
+    appliedRemoteRef.current=false;
+    if(!firstStampRef.current){ firstStampRef.current=true; return; }
+    if(fromRemote||!loadedRef.current)return;
     const ts=new Date().toISOString();
     localTsRef.current=ts; try{localStorage.setItem(SYNC_TS_KEY,ts);}catch(e){}
   },[groups,newcomers,portfolios,performance,teacherPct]);
@@ -2113,6 +2131,7 @@ function App(){
       });
     }
     setSelMonth(targetMonth);
+    setSelYear(targetYear);
     setView("month");
     setAddingMonth(false);
   };
@@ -2122,6 +2141,14 @@ function App(){
     groups.forEach(g=>{const k=`${g.year}-${g.month}`;if(!seen.has(k)){seen.add(k);res.push({month:g.month,year:g.year});}});
     res.sort((a,b)=>a.year!==b.year?a.year-b.year:a.month-b.month);
     return res;
+  },[groups]);
+
+  // Years offered when opening a month: last year through next year, plus any
+  // year already present in the data, so an old month stays reachable for good.
+  const yearOptions=useMemo(()=>{
+    const ys=new Set([NOW_YEAR-1,NOW_YEAR,NOW_YEAR+1]);
+    groups.forEach(g=>{ if(Number.isFinite(g.year))ys.add(g.year); });
+    return[...ys].sort((a,b)=>a-b);
   },[groups]);
 
   const monthStats=(month,year)=>{
@@ -2194,7 +2221,7 @@ function App(){
     return(
       <div style={{minHeight:"100vh",background:BG,padding:"calc(34px + var(--safe-top)) 16px 40px"}}>
         <div className="page">
-          <MonthView monthIdx={selMonth} year={NOW_YEAR} groups={groups}
+          <MonthView monthIdx={selMonth} year={selYear} groups={groups}
             onBack={()=>setView("payments")}
             onSelectGroup={id=>{setSelGroup(id);setView("group");}}
             onUpdateGroup={updGroup} onDeleteGroup={delGroup} onCreateGroup={addGroup}
@@ -2276,7 +2303,7 @@ function App(){
               const pctv=due>0?Math.min(100,Math.round((paid/due)*100)):0;
               const isCurrent=month===NOW_MONTH&&year===NOW_YEAR;
               return(
-                <div key={`${year}-${month}-card`} onClick={()=>{setSelMonth(month);setView("month");}} className="tap"
+                <div key={`${year}-${month}-card`} onClick={()=>{setSelMonth(month);setSelYear(year);setView("month");}} className="tap"
                   style={{background:BG2,border:`1px solid ${isCurrent?YD:G2}`,borderRadius:R.lg,padding:"16px 18px",cursor:"pointer",boxShadow:SH1}}>
                   <div style={{display:"flex",alignItems:"center",gap:14}}>
                     <div style={{background:isCurrent?Y:BG3,borderRadius:R.md,padding:"8px 12px",textAlign:"center",flexShrink:0,minWidth:60}}>
@@ -2318,10 +2345,16 @@ function App(){
           <Overlay onClose={()=>setAddingMonth(false)}>
             <div style={{fontWeight:W.bold,fontSize:T.h2,color:TXT,marginBottom:18}}>Open Month</div>
             <Lbl>Select Month</Lbl>
-            <select value={newMonthIdx} onChange={e=>setNewMonthIdx(Number(e.target.value))}
-              style={{background:BG3,border:`1.5px solid ${G2}`,borderRadius:R_BTN,color:TXT,padding:"13px 14px",fontSize:16,outline:"none",width:"100%",marginBottom:18,WebkitAppearance:"none"}}>
-              {MONTHS.map((m,i)=><option key={m} value={i}>{m} {NOW_YEAR}</option>)}
-            </select>
+            <div style={{display:"flex",gap:8,marginBottom:18}}>
+              <select value={newMonthIdx} onChange={e=>setNewMonthIdx(Number(e.target.value))}
+                style={{background:BG3,border:`1.5px solid ${G2}`,borderRadius:R_BTN,color:TXT,padding:"13px 14px",fontSize:16,outline:"none",flex:2,minWidth:0,WebkitAppearance:"none"}}>
+                {MONTHS.map((m,i)=><option key={m} value={i}>{m}</option>)}
+              </select>
+              <select value={newMonthYear} onChange={e=>setNewMonthYear(Number(e.target.value))}
+                style={{background:BG3,border:`1.5px solid ${G2}`,borderRadius:R_BTN,color:TXT,padding:"13px 14px",fontSize:16,outline:"none",flex:1,minWidth:0,WebkitAppearance:"none"}}>
+                {yearOptions.map(y=><option key={y} value={y}>{y}</option>)}
+              </select>
+            </div>
             {activeMonths.length>0&&(
               <>
                 <Lbl>Copy students from (optional)</Lbl>
@@ -2337,7 +2370,7 @@ function App(){
             )}
             <div style={{display:"flex",gap:10}}>
               <OutBtn onClick={()=>setAddingMonth(false)} style={{flex:1,textAlign:"center"}}>Cancel</OutBtn>
-              <YBtn onClick={()=>openMonth(newMonthIdx,NOW_YEAR,copyFromMonth||null)} style={{flex:2,textAlign:"center"}}>Open Month</YBtn>
+              <YBtn onClick={()=>openMonth(newMonthIdx,newMonthYear,copyFromMonth||null)} style={{flex:2,textAlign:"center"}}>Open Month</YBtn>
             </div>
           </Overlay>
         )}
