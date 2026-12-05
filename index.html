@@ -15,7 +15,6 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
   :root{
@@ -68,82 +67,71 @@ function saveData(key,data){ const s=JSON.stringify(data); try{localStorage.setI
 function loadData(key){ try{ const d=localStorage.getItem(key)||sessionStorage.getItem(key); if(d){const p=JSON.parse(d);if(Array.isArray(p))return p;} }catch(e){} return null; }
 window._saveData=saveData; window._loadData=loadData;
 
-// ── Optional "save to a file on this computer" (File System Access API) ──
-// A FileSystemFileHandle can't live in localStorage, so it's kept in IndexedDB.
-const FS_SUPPORTED = typeof window.showSaveFilePicker === "function";
+// ── The data folder on this computer (File System Access API) ──
+// The app works on a computer in Chrome or Edge and keeps everything in ONE
+// folder the teacher chooses:
+//   data.json     – the current data, rewritten after every change
+//   changes.txt   – every change in plain words, oldest first (never trimmed)
+//   history.json  – the list the app's Change history screen reads
+//   versions/     – a full copy of the data for each change, to go back to
+// A folder handle can't live in localStorage, so it's remembered in IndexedDB.
+const FOLDER_SUPPORTED = typeof window.showDirectoryPicker === "function";
 const _idb=(()=>{
   const DB="myClassesFS", ST="h";
   const open=()=>new Promise((res,rej)=>{ const r=indexedDB.open(DB,1); r.onupgradeneeded=()=>{ if(!r.result.objectStoreNames.contains(ST)) r.result.createObjectStore(ST); }; r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); });
   const run=(mode,fn)=>open().then(db=>new Promise((res,rej)=>{ const tx=db.transaction(ST,mode); const rq=fn(tx.objectStore(ST)); tx.oncomplete=()=>res(rq&&rq.result); tx.onerror=()=>rej(tx.error); tx.onabort=()=>rej(tx.error); }));
   return { get:(k)=>run("readonly",st=>st.get(k)), set:(k,v)=>run("readwrite",st=>st.put(v,k)), del:(k)=>run("readwrite",st=>st.delete(k)) };
 })();
-async function _fsWrite(handle,obj){ const w=await handle.createWritable(); await w.write(JSON.stringify(obj,null,2)); await w.close(); }
-async function _fsRead(handle){ const f=await handle.getFile(); const t=await f.text(); return t&&t.trim()?JSON.parse(t):null; }
-window._fs={ FS_SUPPORTED, idb:_idb, write:_fsWrite, read:_fsRead };
-
-// ── Local change history ("memory") ──────────────────────────────────
-// Every change is kept on THIS device as a full copy of the data plus a short
-// plain-language list of what changed, so nothing can silently disappear and
-// any earlier version can be brought back. Summaries ("meta") and the copies
-// ("data") live in separate stores so the list opens fast. Oldest entries
-// beyond KEEP are dropped automatically.
-const _hist=(()=>{
-  const DB="myClassesHistory", META="meta", DATA="data", KEEP=300;
-  let dbp=null;
-  const open=()=>dbp||(dbp=new Promise((res,rej)=>{
-    const r=indexedDB.open(DB,1);
-    r.onupgradeneeded=()=>{ const db=r.result;
-      if(!db.objectStoreNames.contains(META))db.createObjectStore(META,{keyPath:"id",autoIncrement:true});
-      if(!db.objectStoreNames.contains(DATA))db.createObjectStore(DATA); };
-    r.onsuccess=()=>res(r.result); r.onerror=()=>{ dbp=null; rej(r.error); };
-  }));
-  const done=t=>new Promise((res,rej)=>{ t.oncomplete=()=>res(); t.onerror=()=>rej(t.error); t.onabort=()=>rej(t.error); });
-  const req=r=>new Promise((res,rej)=>{ r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); });
-  async function add(meta,data){
-    const db=await open(); const t=db.transaction([META,DATA],"readwrite");
-    const ms=t.objectStore(META), ds=t.objectStore(DATA);
-    const r=ms.add({...meta}); let id=null;
-    r.onsuccess=()=>{ id=r.result; ds.put(data,id); };
-    const c=ms.count();
-    c.onsuccess=()=>{
-      let extra=c.result-KEEP; if(extra<=0)return;
-      const cur=ms.openCursor();
-      cur.onsuccess=()=>{ const k=cur.result; if(!k||extra<=0)return; ds.delete(k.primaryKey); k.delete(); extra--; k.continue(); };
-    };
-    await done(t); return id;
-  }
-  async function listMeta(limit){
-    const db=await open(); const t=db.transaction(META,"readonly"); const out=[];
-    await new Promise((res,rej)=>{
-      const cur=t.objectStore(META).openCursor(null,"prev");
-      cur.onsuccess=()=>{ const k=cur.result; if(!k||(limit&&out.length>=limit))return res(); out.push(k.value); k.continue(); };
-      cur.onerror=()=>rej(cur.error);
-    });
-    return out;
-  }
-  async function getData(id){ const db=await open(); return req(db.transaction(DATA,"readonly").objectStore(DATA).get(id)); }
-  async function latest(){ const m=await listMeta(1); if(!m.length)return null; return {...m[0],data:await getData(m[0].id)}; }
-  async function clear(){ const db=await open(); const t=db.transaction([META,DATA],"readwrite"); t.objectStore(META).clear(); t.objectStore(DATA).clear(); await done(t); }
-  async function exportAll(){
-    const metas=await listMeta(); const db=await open(); const ds=db.transaction(DATA,"readonly").objectStore(DATA);
-    return Promise.all(metas.map(m=>req(ds.get(m.id)).then(data=>({...m,data}))));
-  }
-  return { add, listMeta, getData, latest, clear, exportAll, KEEP };
+const _folder=(()=>{
+  const KEEP=500;   // full copies kept in versions/ (changes.txt keeps everything)
+  let q=Promise.resolve();   // one write at a time, in order
+  const queue=fn=>{ const p=q.then(fn,fn); q=p.catch(()=>{}); return p; };
+  const readText=async(dir,name)=>{
+    try{ const fh=await dir.getFileHandle(name); return await (await fh.getFile()).text(); }
+    catch(e){ if(e&&e.name==="NotFoundError")return null; throw e; }
+  };
+  const readJSON=async(dir,name)=>{ const t=await readText(dir,name); return t&&t.trim()?JSON.parse(t):null; };
+  const writeText=async(dir,name,text)=>{ const fh=await dir.getFileHandle(name,{create:true}); const w=await fh.createWritable(); await w.write(text); await w.close(); };
+  const appendText=async(dir,name,text)=>{
+    const fh=await dir.getFileHandle(name,{create:true}); const f=await fh.getFile();
+    const w=await fh.createWritable({keepExistingData:true}); await w.seek(f.size); await w.write(f.size?text:CHANGES_HEADER+text); await w.close();
+  };
+  const CHANGES_HEADER="MY CLASSES — CHANGE LOG\nEvery change to your data, oldest at the top, newest at the bottom.\nThe current data is in data.json. A full copy from each moment is in the versions folder.\n";
+  const pad=n=>String(n).padStart(2,"0");
+  const stamp=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+  const readable=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const SRC={edit:"You",start:"Start",open:"Found on open",file:"Loaded from data.json",restore:"Backup restored",history:"Went back to an earlier version"};
+  async function readHistory(dir){ try{ const h=await readJSON(dir,"history.json"); return Array.isArray(h)?h:[]; }catch(e){ return []; } }
+  return {
+    KEEP,
+    readData:dir=>readJSON(dir,"data.json"),
+    writeData:(dir,snap)=>queue(()=>writeText(dir,"data.json",JSON.stringify(snap,null,2))),
+    readHistory,
+    getVersion:async(dir,file)=>readJSON(await dir.getDirectoryHandle("versions"),file),
+    ensureReadme:dir=>queue(async()=>{ if(await readText(dir,"READ ME.txt")===null)await writeText(dir,"READ ME.txt",
+      "This folder holds all your My Classes data. Keep it safe — copy it to a USB stick or cloud drive now and then as a backup.\n\n"+
+      "data.json     Your current data. The app saves here after every change.\n"+
+      "changes.txt   A list of every change in plain words, with date and time.\n"+
+      "versions\\     A full copy of your data from each moment. In the app, Settings > Change history lets you go back to any of them.\n"+
+      "history.json  The list the app uses for its Change history screen.\n\n"+
+      "Don't rename or edit these files by hand.\n"); }),
+    // Save one change: full copy in versions/, a line block in changes.txt, and
+    // the entry at the top of history.json. Returns the updated history list.
+    addVersion:(dir,entry,snap)=>queue(async()=>{
+      const d=new Date(entry.at);
+      const file=`${stamp(d)}-${String(d.getMilliseconds()).padStart(3,"0")}_${entry.source}.json`;
+      const vdir=await dir.getDirectoryHandle("versions",{create:true});
+      await writeText(vdir,file,JSON.stringify({...entry,data:snap},null,2));
+      await appendText(dir,"changes.txt",`\n${readable(d)}  ·  ${SRC[entry.source]||entry.source}\n`+(entry.summary||[]).map(l=>`   - ${l}\n`).join(""));
+      const list=[{...entry,file},...(await readHistory(dir)).filter(e=>e.file!==file)];
+      const keep=list.slice(0,KEEP), drop=list.slice(KEEP);
+      await writeText(dir,"history.json",JSON.stringify(keep,null,1));
+      for(const e of drop){ try{ await vdir.removeEntry(e.file); }catch(err){} }
+      return keep;
+    }),
+  };
 })();
-window._hist=_hist;
-
-// ── Optional cloud account sync (Supabase) ───────────────────────────
-// Sign in with an account to keep the SAME data on your computer and phone.
-// To turn it on, fill in the two values below with YOUR Supabase project's
-// URL and "anon"/publishable key (see SYNC-SETUP.md). Both are meant to be
-// public — your data is protected by row-level security, so it's safe to
-// commit them here. Leave them blank to keep the app local-only.
-const SUPABASE_URL="https://wvhhroiteltxeuorpive.supabase.co";
-const SUPABASE_ANON_KEY="sb_publishable_E6iQrf9CnYnBTD92VdpDcA_gyvx1pUh"; // publishable (public) key — safe to commit
-window._syncEnabled = !!(SUPABASE_URL && SUPABASE_ANON_KEY && window.supabase);
-window._sb = window._syncEnabled
-  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {auth:{persistSession:true,autoRefreshToken:true}})
-  : null;
+window._idb=_idb; window._folder=_folder;
 </script>
 <script type="text/babel">
 const{useState,useMemo,useEffect,useCallback,useRef}=React;
@@ -1988,8 +1976,7 @@ const HIST_SRC={
   edit:{label:"You",bg:YSOFT,fg:"#5a4a00"},
   start:{label:"Start",bg:BG3,fg:G1},
   open:{label:"Found on open",bg:BG3,fg:G1},
-  cloud:{label:"Other device",bg:"#E8F1FD",fg:"#1F5FAF"},
-  file:{label:"Save file",bg:"#E8F1FD",fg:"#1F5FAF"},
+  file:{label:"From data.json",bg:"#E8F1FD",fg:"#1F5FAF"},
   restore:{label:"Backup restored",bg:"#EAF7EF",fg:"#17804A"},
   history:{label:"Went back",bg:"#EAF7EF",fg:"#17804A"},
 };
@@ -2001,34 +1988,24 @@ const dayLabel=(iso)=>{
   return d.toLocaleDateString(undefined,{weekday:"short",day:"numeric",month:"long",year:"numeric"});
 };
 
-function HistoryView({version,onBack,onRestore,onExport,onClear}){
-  const[items,setItems]=useState(null);
+function HistoryView({items,folderName,onBack,onRestore}){
   const[expanded,setExpanded]=useState({});
-  const[ask,setAsk]=useState(null);   // entry to restore, or "clear"
+  const[ask,setAsk]=useState(null);   // entry to go back to
   const[toast,setToast]=useState("");
-  useEffect(()=>{
-    let c=false;
-    window._hist.listMeta().then(r=>{ if(!c)setItems(r); }).catch(()=>{ if(!c)setItems([]); });
-    return()=>{ c=true; };
-  },[version]);
   const flash=(m)=>{ setToast(m); setTimeout(()=>setToast(""),2600); };
   const days=[]; (items||[]).forEach(e=>{ const k=dayLabel(e.at); const last=days[days.length-1]; if(last&&last.k===k)last.list.push(e); else days.push({k,list:[e]}); });
-  const latestId=items&&items.length?items[0].id:null;
+  const latestId=items&&items.length?items[0].file:null;
   return(
     <div style={{paddingBottom:60}}>
       <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:14}}>
         <BackBtn onClick={onBack}/>
         <div style={{flex:1,minWidth:0}}>
           <h2 style={{margin:0,color:TXT,fontSize:T.h1,fontWeight:W.bold}}>Change history</h2>
-          <div style={{color:G1,fontSize:T.sub,fontWeight:W.med}}>{items?`${items.length} saved version${items.length!==1?"s":""} on this device`:"Loading…"}</div>
+          <div style={{color:G1,fontSize:T.sub,fontWeight:W.med}}>{items.length} saved version{items.length!==1?"s":""} in {folderName}</div>
         </div>
       </div>
       <div style={{background:BG2,border:`1px solid ${G2}`,borderRadius:R.md,padding:"12px 14px",marginBottom:14,fontSize:T.sub,color:G1,lineHeight:1.5}}>
-        Every change you make is remembered here, together with a full copy of your data. If something looks wrong or mixed up, find the moment before it happened and tap <b style={{color:TXT}}>Go back to this</b>. Nothing is lost — your current data is saved here first. The last {window._hist.KEEP} versions are kept.
-      </div>
-      <div style={{display:"flex",gap:8,marginBottom:18}}>
-        <OutBtn onClick={()=>onExport().then(ok=>flash(ok?"✓ Memory file downloaded":"✗ Couldn't create the file"))} style={{flex:1,textAlign:"center",display:"flex",alignItems:"center",justifyContent:"center",gap:8}}><Icon name="download" size={17} color={G1}/> Download memory file</OutBtn>
-        <OutBtn onClick={()=>setAsk("clear")} style={{textAlign:"center",color:BAD}}>Clear</OutBtn>
+        Every change is saved in your folder <b style={{color:TXT}}>{folderName}</b>: a plain list in <b style={{color:TXT}}>changes.txt</b> and a full copy in the <b style={{color:TXT}}>versions</b> folder. If something looks wrong or mixed up, find the moment before it happened and tap <b style={{color:TXT}}>Go back to this</b>. Nothing is lost — your current data is saved first. The latest {window._folder.KEEP} copies are kept; changes.txt keeps everything.
       </div>
       {items&&!items.length&&<div style={{color:G1,textAlign:"center",padding:"40px 0",border:`1.5px dashed ${G2}`,borderRadius:R.md,background:BG2}}>No changes recorded yet.</div>}
       {days.map(day=>(
@@ -2037,21 +2014,21 @@ function HistoryView({version,onBack,onRestore,onExport,onClear}){
           <div style={{display:"flex",flexDirection:"column",gap:8}}>
             {day.list.map(e=>{
               const src=HIST_SRC[e.source]||HIST_SRC.edit;
-              const lines=e.summary||[]; const open=!!expanded[e.id]; const shown=open?lines:lines.slice(0,4);
+              const lines=e.summary||[]; const open=!!expanded[e.file]; const shown=open?lines:lines.slice(0,4);
               return(
-                <div key={e.id} style={{background:BG2,border:`1px solid ${G2}`,borderRadius:R.md,padding:"12px 14px",boxShadow:SH1}}>
+                <div key={e.file} style={{background:BG2,border:`1px solid ${G2}`,borderRadius:R.md,padding:"12px 14px",boxShadow:SH1}}>
                   <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}>
                     <span style={{fontWeight:W.bold,color:TXT,fontSize:T.body}}>{new Date(e.at).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit"})}</span>
                     <span style={{background:src.bg,color:src.fg,fontSize:11,fontWeight:W.semi,borderRadius:R.pill,padding:"2px 8px"}}>{src.label}</span>
-                    {e.id===latestId&&<span style={{color:GOOD,fontSize:11,fontWeight:W.semi}}>· current</span>}
+                    {e.file===latestId&&<span style={{color:GOOD,fontSize:11,fontWeight:W.semi}}>· current</span>}
                   </div>
                   <ul style={{margin:0,paddingLeft:18,color:TXT,fontSize:T.sub,lineHeight:1.55}}>
                     {shown.map((l,i)=><li key={i} style={{wordBreak:"break-word"}}>{l}</li>)}
                   </ul>
                   <div style={{display:"flex",alignItems:"center",gap:10,marginTop:8}}>
-                    {lines.length>4&&<button onClick={()=>setExpanded(x=>({...x,[e.id]:!open}))} style={{background:"none",border:"none",padding:0,color:G1,fontSize:12.5,fontWeight:W.semi,cursor:"pointer"}}>{open?"Show less":`Show ${lines.length-4} more`}</button>}
+                    {lines.length>4&&<button onClick={()=>setExpanded(x=>({...x,[e.file]:!open}))} style={{background:"none",border:"none",padding:0,color:G1,fontSize:12.5,fontWeight:W.semi,cursor:"pointer"}}>{open?"Show less":`Show ${lines.length-4} more`}</button>}
                     <div style={{flex:1}}/>
-                    {e.id!==latestId&&<button onClick={()=>setAsk(e)} style={{background:BG3,border:`1px solid ${G2}`,borderRadius:R.sm,padding:"7px 12px",color:TXT,fontSize:12.5,fontWeight:W.semi,cursor:"pointer"}}>Go back to this</button>}
+                    {e.file!==latestId&&<button onClick={()=>setAsk(e)} style={{background:BG3,border:`1px solid ${G2}`,borderRadius:R.sm,padding:"7px 12px",color:TXT,fontSize:12.5,fontWeight:W.semi,cursor:"pointer"}}>Go back to this</button>}
                   </div>
                 </div>
               );
@@ -2059,19 +2036,62 @@ function HistoryView({version,onBack,onRestore,onExport,onClear}){
           </div>
         </div>
       ))}
-      {ask&&ask!=="clear"&&(
+      {ask&&(
         <Confirm title="Go back to this version?" confirmLabel="Go back"
-          message={`Your data will return to how it was on ${fmtWhen(ask.at)}. What you have right now is saved in this history first, so you can switch back any time.`}
+          message={`Your data will return to how it was on ${fmtWhen(ask.at)}. What you have right now is saved in the history first, so you can switch back any time.`}
           onClose={()=>setAsk(null)}
           onConfirm={()=>{ const e=ask; setAsk(null); onRestore(e).then(ok=>flash(ok?"✓ Version restored":"✗ Couldn't restore that version")); }}/>
       )}
-      {ask==="clear"&&(
-        <Confirm title="Clear history?" confirmLabel="Clear"
-          message="This deletes all saved versions on this device. Your current data is not touched — a new starting point is saved right away."
-          onClose={()=>setAsk(null)}
-          onConfirm={()=>{ setAsk(null); onClear().then(()=>flash("✓ History cleared")); }}/>
-      )}
       {toast&&<div style={{position:"fixed",bottom:"calc(26px + var(--safe-bottom))",left:"50%",transform:"translateX(-50%)",background:TXT,color:"#fff",borderRadius:R.pill,padding:"9px 16px",fontSize:T.sub,fontWeight:W.semi,boxShadow:SH2,zIndex:1100}}>{toast}</div>}
+    </div>
+  );
+}
+
+// ── Computer-only start screen: choose / reopen the data folder ──
+function FolderGate({state,folderName,message,onChoose,onAllow,onBackup,installEvt,onInstall}){
+  const card={background:BG2,border:`1px solid ${G2}`,borderRadius:R.lg,padding:"26px 24px",boxShadow:SH1,maxWidth:480,width:"100%"};
+  const head=(title,sub)=>(<>
+    <div style={{width:52,height:52,borderRadius:R.md,background:Y,display:"flex",alignItems:"center",justifyContent:"center",marginBottom:16}}><Icon name="folder" size={26} color={TXT}/></div>
+    <div style={{fontWeight:W.bold,fontSize:T.h1,color:TXT,marginBottom:6}}>{title}</div>
+    <div style={{color:G1,fontSize:T.body,lineHeight:1.55,marginBottom:20}}>{sub}</div>
+  </>);
+  let body=null;
+  if(state==="loading")body=<div style={{color:G1,fontSize:T.body}}>Opening your data…</div>;
+  else if(state==="unsupported")body=(<>
+    {head("Open My Classes on your computer","My Classes saves everything in a folder on your computer, so it only works in Google Chrome or Microsoft Edge on a Windows or Mac computer. Please open this page there.")}
+    <div style={{background:BG3,border:`1px solid ${G2}`,borderRadius:R.md,padding:"12px 14px",fontSize:T.sub,color:G1,lineHeight:1.5,marginBottom:14}}>
+      Have records saved in this browser from before? Download them here, then use <b style={{color:TXT}}>Settings → Restore from file</b> on your computer.
+    </div>
+    <OutBtn onClick={onBackup} style={{width:"100%",textAlign:"center",display:"flex",alignItems:"center",justifyContent:"center",gap:8}}><Icon name="download" size={17} color={G1}/> Download my data from this browser</OutBtn>
+  </>);
+  else if(state==="permission")body=(<>
+    {head("Open your data folder",<>Your data is saved in the folder <b style={{color:TXT}}>{folderName||"My Classes"}</b>. Click <b style={{color:TXT}}>Continue</b>, then choose <b style={{color:TXT}}>Allow</b> (or "Allow on every visit") so the app can keep saving there.</>)}
+    <YBtn onClick={onAllow} style={{width:"100%",textAlign:"center",marginBottom:10}}>Continue</YBtn>
+    <OutBtn onClick={onChoose} style={{width:"100%",textAlign:"center"}}>Use a different folder</OutBtn>
+  </>);
+  else body=(<>
+    {head("Choose where to keep your data","Pick a folder on this computer, for example a new folder called “My Classes” in Documents. The app saves every change there, so you always know where your records are.")}
+    <div style={{background:BG3,border:`1px solid ${G2}`,borderRadius:R.md,padding:"12px 14px",fontSize:T.sub,color:G1,lineHeight:1.65,marginBottom:18}}>
+      <div style={{color:TXT,fontWeight:W.semi,marginBottom:4}}>The folder will contain:</div>
+      <div><b style={{color:TXT}}>data.json</b> — your current data</div>
+      <div><b style={{color:TXT}}>changes.txt</b> — every change, with date &amp; time</div>
+      <div><b style={{color:TXT}}>versions</b> — a full copy from each change, to go back to</div>
+    </div>
+    <YBtn onClick={onChoose} style={{width:"100%",textAlign:"center"}}>Choose a folder</YBtn>
+    <div style={{color:G1,fontSize:12.5,lineHeight:1.5,marginTop:12}}>Already used My Classes on this computer? Choose the same folder and your data loads from it.</div>
+  </>);
+  return(
+    <div style={{minHeight:"100vh",background:BG,display:"flex",alignItems:"center",justifyContent:"center",padding:"calc(34px + var(--safe-top)) 16px 40px",flexDirection:"column",gap:14}}>
+      <div style={card}>
+        {body}
+        {message&&<div style={{color:BAD,fontSize:T.sub,marginTop:12,lineHeight:1.45}}>{message}</div>}
+      </div>
+      {installEvt&&(state==="none"||state==="permission")&&(
+        <div style={{...card,padding:"14px 18px",background:YSOFT,border:`1px solid ${YD}`,boxShadow:"none"}}>
+          <div style={{fontSize:T.sub,color:"#5a4a00",lineHeight:1.5,marginBottom:9}}>Tip: <b>install the app</b> and choose <b>"Allow on every visit"</b> — then it opens your folder with no clicks.</div>
+          <OutBtn onClick={onInstall} style={{width:"100%",textAlign:"center",background:BG2}}>Install app</OutBtn>
+        </div>
+      )}
     </div>
   );
 }
@@ -2079,10 +2099,9 @@ function HistoryView({version,onBack,onRestore,onExport,onClear}){
 // ── Main App ──
 const loadObj=(k)=>{ try{const s=localStorage.getItem(k)||sessionStorage.getItem(k); if(s){const o=JSON.parse(s); if(o&&typeof o==="object"&&!Array.isArray(o))return o;} }catch(e){} return {}; };
 // Stable string of the *meaningful* data in a snapshot (ignores the savedAt
-// timestamp). Used to skip pushing/applying data that hasn't actually changed,
-// which prevents sync feedback loops between devices.
-const SYNC_TS_KEY="myClassesSyncTs";
-const syncContent=(s)=>{ try{return JSON.stringify({g:s.groups,n:s.newcomers,p:s.portfolios,f:s.performance,t:s.teacherPct,d:s.defaultFee});}catch(e){return "";} };
+// timestamp). Used to tell whether two versions really differ.
+const EDIT_TS_KEY="myClassesEditTs";
+const dataKey=(s)=>{ try{return JSON.stringify({g:s.groups,n:s.newcomers,p:s.portfolios,f:s.performance,t:s.teacherPct,d:s.defaultFee});}catch(e){return "";} };
 function App(){
   const[groups,setGroups]=useState(()=>{
     const d=window._loadData(SAVE_KEY);
@@ -2114,75 +2133,65 @@ function App(){
   const[defaultFee,setDefaultFee]=useState(DEFAULT_FEE);
   const changeFee=(v)=>setDefaultFee(setDefaultFeeGlobal(v));
 
-  // ── Optional auto-save to a file on this computer ──
-  const[fileState,setFileState]=useState(FS_SUPPORTED?"off":"unsupported"); // off|connected|reconnect|unsupported
-  const[fileName,setFileName]=useState("");
+  // ── Data folder on this computer ──
+  // The app keeps everything in ONE folder the teacher picks (e.g. Documents/My
+  // Classes): data.json is the current data, changes.txt lists every change in
+  // plain words, and versions/ holds a full copy for each change.
+  const[folderState,setFolderState]=useState(FOLDER_SUPPORTED?"loading":"unsupported"); // loading|none|permission|ready|unsupported
+  const[folderName,setFolderName]=useState("");
+  const[folderMsg,setFolderMsg]=useState("");
   const[installEvt,setInstallEvt]=useState(null);
-  const[bannerHidden,setBannerHidden]=useState(false);
-  const fileHandleRef=useRef(null);
+  const dirRef=useRef(null);
   const loadedRef=useRef(false);
   const saveTimerRef=useRef(null);
-
-  // ── Optional cloud account sync (shared across computer + phone) ──
-  const SYNC=window._syncEnabled, sb=window._sb;
-  const[session,setSession]=useState(null);
-  const[authEmail,setAuthEmail]=useState("");
-  const[authPass,setAuthPass]=useState("");
-  const[authBusy,setAuthBusy]=useState(false);
-  const[authMsg,setAuthMsg]=useState("");
-  const[syncState,setSyncState]=useState("off"); // off|syncing|synced|error
-  const pushTimerRef=useRef(null);
-  const pulledRef=useRef(false);          // true once the first pull for this session finished
-  const lastSyncContentRef=useRef(null);  // last data string we pushed or applied (loop guard)
-  const localTsRef=useRef((()=>{ try{return localStorage.getItem(SYNC_TS_KEY)||null;}catch(e){return null;} })());
+  // When this device last had a genuine edit — decides whether data.json or the
+  // browser's own copy is newer when the folder is opened.
+  const localTsRef=useRef((()=>{ try{return localStorage.getItem(EDIT_TS_KEY)||localStorage.getItem("myClassesSyncTs")||null;}catch(e){return null;} })());
   const firstStampRef=useRef(false);      // false until the mount run of the stamp effect is past
-  const appliedRemoteRef=useRef(false);   // set when a render comes from file/cloud data, not a teacher edit
+  const appliedRemoteRef=useRef(false);   // set when a render comes from the folder/another tab, not a teacher edit
 
   // Latest data, readable from timers / event listeners without stale closures
   const liveRef=useRef(null);
   liveRef.current={groups,newcomers,portfolios,performance,teacherPct,defaultFee};
   const snapshot=()=>({v:1,savedAt:new Date().toISOString(),...liveRef.current});
 
-  // ── Local change history ("memory") ──
-  const[histVer,setHistVer]=useState(0);
+  // ── Change history, stored in the folder ──
+  const[histItems,setHistItems]=useState([]);
   const histReadyRef=useRef(false);
   const histLastRef=useRef(null);        // {content,snap} of the last recorded version
   const histSourceRef=useRef("edit");    // where the next change comes from
   const histNoteRef=useRef(null);        // optional first line for the next entry
   const histTimerRef=useRef(null);
-  const histLogRef=useRef([]);           // recent summaries, written into the linked save file
   const recordHistory=(source="edit",note=null)=>{
     histSourceRef.current="edit"; histNoteRef.current=null;
     clearTimeout(histTimerRef.current);
-    if(!histReadyRef.current)return;
-    const snap=snapshot(); const content=syncContent(snap);
+    if(!histReadyRef.current||!dirRef.current)return;
+    const snap=snapshot(); const content=dataKey(snap);
     const prev=histLastRef.current;
     if(prev&&prev.content===content)return;
     let summary; try{ summary=describeChanges(prev&&prev.snap,snap); }catch(e){ summary=["Changes saved"]; }
     if(note)summary.unshift(note);
     histLastRef.current={content,snap};
     if(source==="tab")return;           // the other tab already wrote this entry
-    const entry={at:snap.savedAt,source,summary};
-    histLogRef.current=[entry,...histLogRef.current].slice(0,200);
-    window._hist.add(entry,snap).then(()=>setHistVer(v=>v+1)).catch(()=>{});
+    window._folder.addVersion(dirRef.current,{at:snap.savedAt,source,summary},snap)
+      .then(idx=>setHistItems(idx))
+      .catch(()=>setFolderState("permission"));
   };
   const recordRef=useRef(recordHistory); recordRef.current=recordHistory;
-  const fileSnapshot=()=>({...snapshot(),changeLog:histLogRef.current});
 
-  // Apply data that came from somewhere else (cloud, file, other tab, a backup
+  // Apply data that came from somewhere else (data.json, another tab, a backup
   // or an earlier version). Whatever is on screen right now is written to the
   // history FIRST, so an incoming copy can never silently wipe out an edit.
-  // local:true marks a deliberate restore — it counts as a new edit on this
-  // device, so it is pushed to the cloud instead of losing to an older copy.
-  const applyParsed=(parsed,{source="restore",note=null,local=false}={})=>{
+  // local:true marks a deliberate restore — it counts as a new edit.
+  const applyParsed=(parsed,{source="restore",note=null,local=false,flush=true}={})=>{
     if(!parsed)return false;
     const migrate=arr=>arr.map(g=>({...g,students:(g.students||[]).map(st=>st.pid?st:{...st,pid:st.id})}));
     const isArr=Array.isArray(parsed);
     if(!isArr&&!Array.isArray(parsed.groups))return false;
-    recordHistory(histSourceRef.current,histNoteRef.current);
+    if(flush)recordHistory(histSourceRef.current,histNoteRef.current);
     histSourceRef.current=source; histNoteRef.current=note;
-    if(isArr){ appliedRemoteRef.current=!local; setGroups(migrate(parsed)); return true; }
     appliedRemoteRef.current=!local;
+    if(isArr){ setGroups(migrate(parsed)); return true; }
     setGroups(migrate(parsed.groups));
     setNewcomers(Array.isArray(parsed.newcomers)?parsed.newcomers:[]);
     if(parsed.portfolios&&typeof parsed.portfolios==="object")setPortfolios(parsed.portfolios);
@@ -2192,229 +2201,114 @@ function App(){
     return true;
   };
 
-  // A copy from the save file only wins if it is newer than what this device
-  // already has. Before, the file always won — so edits made while the file
-  // was disconnected were overwritten by its older contents on reconnect.
-  const fileIsNewer=(d)=>{
+  // data.json only wins if it is newer than what this browser already has.
+  const folderIsNewer=(d)=>{
     const lt=localTsRef.current; const ft=d&&!Array.isArray(d)&&d.savedAt;
     return !lt||(!!ft&&ft>lt);
   };
-  const loadFromFile=async(handle)=>{
-    let data=null; try{ data=await window._fs.read(handle); }catch(e){}
-    if(data&&fileIsNewer(data))applyParsed(data,{source:"file"});
-    else{ try{ await window._fs.write(handle,fileSnapshot()); }catch(e){} }
+  // Open a folder: load its data and history, then keep writing to it.
+  const connectFolder=async(dir)=>{
+    dirRef.current=dir; setFolderName(dir.name||"My Classes");
+    let data=null; try{ data=await window._folder.readData(dir); }catch(e){}
+    const idx=await window._folder.readHistory(dir);
+    let lastSnap=null;
+    if(idx[0]){ try{ const v=await window._folder.getVersion(dir,idx[0].file); lastSnap=v&&v.data; }catch(e){} }
+    histLastRef.current=lastSnap?{content:dataKey(lastSnap),snap:lastSnap}:null;
+    setHistItems(idx);
+    histReadyRef.current=true;
+    if(data&&folderIsNewer(data)){
+      applyParsed(data,{source:"file",flush:false});   // recorded by the history effect
+    }else{
+      try{ await window._folder.writeData(dir,snapshot()); }catch(e){}
+      recordRef.current(lastSnap?"open":"start");
+    }
+    try{ await window._folder.ensureReadme(dir); }catch(e){}
+    loadedRef.current=true;
+    setFolderState("ready");
   };
+  const chooseFolder=async()=>{
+    let dir;
+    try{ dir=await window.showDirectoryPicker({id:"myclasses",mode:"readwrite",startIn:"documents"}); }
+    catch(e){ return; }                      // picker cancelled
+    try{
+      const p=await dir.requestPermission({mode:"readwrite"});
+      if(p!=="granted"){ setFolderMsg("The app needs permission to save in that folder."); return; }
+      // Leaving an old folder: make sure it holds the very latest data first.
+      if(dirRef.current&&folderState==="ready"){ try{ await window._folder.writeData(dirRef.current,snapshot()); }catch(e){} }
+      histReadyRef.current=false;
+      await window._idb.set("dataFolder",dir);
+      setFolderMsg("");
+      await connectFolder(dir);
+    }catch(e){ setFolderMsg("Couldn't use that folder. Try another one, e.g. a new folder in Documents."); }
+  };
+  const allowFolder=async()=>{
+    const dir=dirRef.current; if(!dir)return;
+    try{
+      const p=await dir.requestPermission({mode:"readwrite"});
+      if(p==="granted")await connectFolder(dir);
+      else setFolderMsg("Choose \"Allow\" so the app can save your changes.");
+    }catch(e){ setFolderMsg("That folder can't be opened any more. Choose it again or pick another one."); }
+  };
+  const doInstall=async()=>{ if(!installEvt)return; installEvt.prompt(); try{ await installEvt.userChoice; }catch(e){} setInstallEvt(null); };
 
-  // On open: reconnect a previously linked file (silent if permission persists — installed PWA)
+  // On open: find the remembered folder (silent if permission persists — installed app)
   useEffect(()=>{
     let cancelled=false;
     const onBIP=(e)=>{ e.preventDefault(); setInstallEvt(e); };
     window.addEventListener("beforeinstallprompt",onBIP);
-    if(!FS_SUPPORTED){ loadedRef.current=true; return()=>window.removeEventListener("beforeinstallprompt",onBIP); }
-    (async()=>{
-      try{
-        const handle=await window._fs.idb.get("linkedFile");
-        if(!handle||cancelled)return;
-        fileHandleRef.current=handle; setFileName(handle.name||"my-classes.json");
-        let perm="prompt";
-        try{ perm=await handle.queryPermission({mode:"readwrite"}); }catch(e){}
-        if(cancelled)return;
-        if(perm==="granted"){
-          await loadFromFile(handle);
-          setFileState("connected");
-        }else{ setFileState("reconnect"); }
-      }catch(e){}
-      finally{ setTimeout(()=>{ loadedRef.current=true; },0); }
+    if(FOLDER_SUPPORTED)(async()=>{
+      let dir=null; try{ dir=await window._idb.get("dataFolder"); }catch(e){}
+      if(cancelled)return;
+      if(!dir){ setFolderState("none"); return; }
+      dirRef.current=dir; setFolderName(dir.name||"My Classes");
+      let perm="prompt"; try{ perm=await dir.queryPermission({mode:"readwrite"}); }catch(e){}
+      if(cancelled)return;
+      if(perm==="granted"){ try{ await connectFolder(dir); }catch(e){ setFolderState("permission"); } }
+      else setFolderState("permission");
     })();
     return()=>{ cancelled=true; window.removeEventListener("beforeinstallprompt",onBIP); };
   },[]);
 
-  // Debounced write to the linked file whenever anything changes
+  // Write data.json shortly after every change
+  const writeNow=()=>{ clearTimeout(saveTimerRef.current); if(dirRef.current&&loadedRef.current)window._folder.writeData(dirRef.current,snapshot()).catch(()=>setFolderState("permission")); };
   useEffect(()=>{
-    if(fileState!=="connected"||!fileHandleRef.current||!loadedRef.current)return;
+    if(folderState!=="ready")return;
     clearTimeout(saveTimerRef.current);
-    saveTimerRef.current=setTimeout(async()=>{
-      try{ await window._fs.write(fileHandleRef.current,fileSnapshot()); }
-      catch(e){ setFileState("reconnect"); }
-    },700);
+    saveTimerRef.current=setTimeout(writeNow,600);
     return()=>clearTimeout(saveTimerRef.current);
-  },[groups,newcomers,portfolios,performance,teacherPct,defaultFee,fileState]);
+  },[groups,newcomers,portfolios,performance,teacherPct,defaultFee,folderState]);
 
-  // ── Cloud sync helpers ──
-  const doPush=async(uid)=>{
-    if(!SYNC||!sb||!uid)return;
-    const snap=snapshot(); const content=syncContent(snap);
-    if(content===lastSyncContentRef.current){ setSyncState("synced"); return; }
-    setSyncState("syncing");
-    const ts=new Date().toISOString();
-    const{error}=await sb.from("user_data").upsert({user_id:uid,data:snap,updated_at:ts});
-    if(error){ setSyncState("error"); return; }
-    lastSyncContentRef.current=content;
-    localTsRef.current=ts; try{localStorage.setItem(SYNC_TS_KEY,ts);}catch(e){}
-    setSyncState("synced");
-  };
-  const pullOnce=async(uid)=>{
-    if(!SYNC||!sb||!uid)return;
-    setSyncState("syncing");
-    try{
-      const{data,error}=await sb.from("user_data").select("data,updated_at").eq("user_id",uid).maybeSingle();
-      if(error)throw error;
-      if(data&&data.data&&Array.isArray(data.data.groups)){
-        const remoteAt=data.updated_at||data.data.savedAt||"";
-        const localTs=localTsRef.current;
-        if(!localTs||remoteAt>localTs){
-          applyParsed(data.data,{source:"cloud"});
-          lastSyncContentRef.current=syncContent(data.data);
-          localTsRef.current=remoteAt; try{localStorage.setItem(SYNC_TS_KEY,remoteAt);}catch(e){}
-          setSyncState("synced");
-        }else{
-          lastSyncContentRef.current=null; // local is newer → force a push
-          await doPush(uid);
-        }
-      }else{
-        lastSyncContentRef.current=null; // no cloud row yet → seed from this device
-        await doPush(uid);
-      }
-      pulledRef.current=true;
-    }catch(e){ setSyncState("error"); }
-  };
-  const signIn=async()=>{
-    if(!sb)return; setAuthBusy(true); setAuthMsg("");
-    const{error}=await sb.auth.signInWithPassword({email:authEmail.trim().toLowerCase(),password:authPass});
-    setAuthBusy(false);
-    if(error)setAuthMsg(error.message||"Sign-in failed"); else{ setAuthPass(""); setAuthMsg(""); }
-  };
-  const signUp=async()=>{
-    if(!sb)return; setAuthBusy(true); setAuthMsg("");
-    const{data,error}=await sb.auth.signUp({email:authEmail.trim().toLowerCase(),password:authPass});
-    setAuthBusy(false);
-    if(error){ setAuthMsg(error.message||"Could not create account"); return; }
-    if(data&&data.session){ setAuthPass(""); setAuthMsg(""); }
-    else setAuthMsg("Account created. Check your email to confirm, then sign in.");
-  };
-  const signOut=async()=>{
-    try{ await sb.auth.signOut(); }catch(e){}
-    pulledRef.current=false; lastSyncContentRef.current=null; setSyncState("off");
-  };
-  const syncNow=async()=>{ if(session&&session.user)await pullOnce(session.user.id); };
-
-  // Track sign-in state
-  useEffect(()=>{
-    if(!SYNC||!sb)return;
-    let sub;
-    sb.auth.getSession().then(({data})=>setSession((data&&data.session)||null)).catch(()=>{});
-    try{ const r=sb.auth.onAuthStateChange((_e,s)=>setSession(s||null)); sub=r.data.subscription; }catch(e){}
-    return()=>{ try{sub&&sub.unsubscribe();}catch(e){} };
-  },[]);
-
-  // On sign-in: pull cloud data, then listen for live changes from other devices
-  useEffect(()=>{
-    if(!SYNC||!sb||!session||!session.user){ pulledRef.current=false; return; }
-    const uid=session.user.id; let channel;
-    pullOnce(uid).then(()=>{
-      try{
-        channel=sb.channel("user_data_"+uid)
-          .on("postgres_changes",{event:"*",schema:"public",table:"user_data",filter:"user_id=eq."+uid},(payload)=>{
-            const row=payload&&payload.new; if(!row||!row.data||!Array.isArray(row.data.groups))return;
-            const content=syncContent(row.data);
-            if(content===lastSyncContentRef.current)return; // our own change echoed back
-            const ts=row.updated_at||row.data.savedAt||new Date().toISOString();
-            // An edit made here that hasn't been sent yet and is newer than the
-            // incoming copy must not be wiped out — keep it; it gets pushed next.
-            const unsent=syncContent(snapshot())!==lastSyncContentRef.current;
-            if(unsent&&localTsRef.current&&localTsRef.current>ts)return;
-            applyParsed(row.data,{source:"cloud"});
-            lastSyncContentRef.current=content;
-            localTsRef.current=ts; try{localStorage.setItem(SYNC_TS_KEY,ts);}catch(e){}
-          })
-          .subscribe();
-      }catch(e){}
-    });
-    return()=>{ try{channel&&sb.removeChannel(channel);}catch(e){} };
-  },[session]);
-
-  // Remember when the teacher last changed data on THIS device (used to resolve
-  // pull conflicts). Only genuine edits may stamp it, so two cases are skipped:
-  //
-  //  - The mount run. Nothing has changed yet, and on every browser without the
-  //    File System Access API (i.e. every phone) loadedRef is already true here,
-  //    so stamping would mark the device as "just edited" on each app open. It
-  //    would then always win the comparison in pullOnce and push its stale data
-  //    over whatever the other device had done since.
-  //  - Renders caused by data arriving from the linked file or the cloud. Those
-  //    are not local edits; pullOnce sets localTsRef to the remote timestamp
-  //    itself, and stamping here would push it back ahead of the cloud.
+  // Remember when the teacher last changed data on THIS device. Skipped on the
+  // mount run (nothing changed yet) and for data loaded from the folder or
+  // another tab, which are not edits made here.
   useEffect(()=>{
     const fromRemote=appliedRemoteRef.current;
     appliedRemoteRef.current=false;
     if(!firstStampRef.current){ firstStampRef.current=true; return; }
     if(fromRemote||!loadedRef.current)return;
     const ts=new Date().toISOString();
-    localTsRef.current=ts; try{localStorage.setItem(SYNC_TS_KEY,ts);}catch(e){}
+    localTsRef.current=ts; try{localStorage.setItem(EDIT_TS_KEY,ts);}catch(e){}
   },[groups,newcomers,portfolios,performance,teacherPct,defaultFee]);
 
-  // Debounced push to the cloud whenever data changes (only while signed in)
-  useEffect(()=>{
-    if(!SYNC||!sb||!session||!session.user||!pulledRef.current)return;
-    const uid=session.user.id;
-    clearTimeout(pushTimerRef.current);
-    pushTimerRef.current=setTimeout(()=>{ doPush(uid); },700);
-    return()=>clearTimeout(pushTimerRef.current);
-  },[groups,newcomers,portfolios,performance,teacherPct,defaultFee,session]);
-
-  const linkFile=async()=>{
-    try{
-      const handle=await window.showSaveFilePicker({suggestedName:"my-classes.json",types:[{description:"My Classes data",accept:{"application/json":[".json"]}}]});
-      fileHandleRef.current=handle; setFileName(handle.name||"my-classes.json");
-      await window._fs.idb.set("linkedFile",handle);
-      loadedRef.current=true;
-      await window._fs.write(handle,fileSnapshot());
-      setFileState("connected"); setBannerHidden(false);
-      setRestoreMsg("✓ Linked & saving to "+(handle.name||"file")); setTimeout(()=>setRestoreMsg(""),3000);
-    }catch(e){ /* picker cancelled */ }
-  };
-  const reconnectFile=async()=>{
-    const handle=fileHandleRef.current; if(!handle)return;
-    try{
-      const perm=await handle.requestPermission({mode:"readwrite"});
-      if(perm==="granted"){ await loadFromFile(handle); loadedRef.current=true; setFileState("connected"); }
-    }catch(e){}
-  };
-  const saveNow=async()=>{ if(!fileHandleRef.current)return; try{ await window._fs.write(fileHandleRef.current,fileSnapshot()); setRestoreMsg("✓ Saved to file"); setTimeout(()=>setRestoreMsg(""),2500); }catch(e){ setFileState("reconnect"); } };
-  const unlinkFile=async()=>{ try{ await window._fs.idb.del("linkedFile"); }catch(e){} fileHandleRef.current=null; setFileName(""); setFileState("off"); };
-  const doInstall=async()=>{ if(!installEvt)return; installEvt.prompt(); try{ await installEvt.userChoice; }catch(e){} setInstallEvt(null); };
-
-  // ── Change history: load on open, then record every change ──
-  useEffect(()=>{
-    let cancelled=false;
-    (async()=>{
-      let last=null, log=[];
-      try{ last=await window._hist.latest(); log=await window._hist.listMeta(200); }catch(e){}
-      if(cancelled)return;
-      histLogRef.current=log.map(({at,source,summary})=>({at,source,summary}));
-      if(last&&last.data)histLastRef.current={content:syncContent(last.data),snap:last.data};
-      histReadyRef.current=true;
-      // First run ever → starting point. Otherwise this only adds an entry if the
-      // data differs from the last recorded version (e.g. changed elsewhere).
-      recordRef.current(last?"open":"start");
-    })();
-    // Don't lose the last few seconds of edits when the app is closed
-    const flush=()=>{ if(document.visibilityState==="hidden")recordRef.current(histSourceRef.current,histNoteRef.current); };
-    const onHide=()=>recordRef.current(histSourceRef.current,histNoteRef.current);
-    document.addEventListener("visibilitychange",flush);
-    window.addEventListener("pagehide",onHide);
-    return()=>{ cancelled=true; document.removeEventListener("visibilitychange",flush); window.removeEventListener("pagehide",onHide); };
-  },[]);
-
+  // ── Record every change in the folder's history ──
   useEffect(()=>{
     if(!histReadyRef.current)return;
     const src=histSourceRef.current;
-    // Data that arrived from elsewhere is recorded at once; your own typing is
+    // Data loaded from elsewhere is recorded at once; your own typing is
     // grouped, so one entry is saved after a short pause instead of per key.
     if(src!=="edit"){ recordHistory(src,histNoteRef.current); return; }
     clearTimeout(histTimerRef.current);
     histTimerRef.current=setTimeout(()=>recordRef.current("edit"),1500);
   },[groups,newcomers,portfolios,performance,teacherPct,defaultFee]);
+
+  // Don't lose the last second of edits when the app is closed or hidden
+  useEffect(()=>{
+    const flush=()=>{ recordRef.current(histSourceRef.current,histNoteRef.current); writeNow(); };
+    const onVis=()=>{ if(document.visibilityState==="hidden")flush(); };
+    document.addEventListener("visibilitychange",onVis);
+    window.addEventListener("pagehide",flush);
+    return()=>{ document.removeEventListener("visibilitychange",onVis); window.removeEventListener("pagehide",flush); };
+  },[]);
 
   // ── Same app open in two tabs/windows ──
   // Each tab used to keep its own copy in memory, so an edit in one tab was
@@ -2424,7 +2318,7 @@ function App(){
     const onStorage=(e)=>{
       if(!e.key||e.newValue==null||e.storageArea!==localStorage)return;
       try{
-        if(e.key===SYNC_TS_KEY){ localTsRef.current=e.newValue; return; }
+        if(e.key===EDIT_TS_KEY){ localTsRef.current=e.newValue; return; }
         const keys=[SAVE_KEY,NEWCOMERS_KEY,PORT_KEY,PERF_KEY,PCT_KEY,FEE_KEY];
         if(!keys.includes(e.key))return;
         recordRef.current(histSourceRef.current,histNoteRef.current);
@@ -2605,26 +2499,12 @@ function App(){
   // it used to drop the teacher's share, and now the default fee too.
   const doBackup=()=>downloadJSON(snapshot(),"myclasses-backup");
 
-  // History screen actions
+  // Change history: go back to a saved version from the folder
   const restoreVersion=async(entry)=>{
     try{
-      const data=await window._hist.getData(entry.id);
-      return applyParsed(data,{source:"history",note:`Went back to the version from ${fmtWhen(entry.at)}`,local:true});
+      const v=await window._folder.getVersion(dirRef.current,entry.file);
+      return applyParsed(v&&v.data,{source:"history",note:`Went back to the version from ${fmtWhen(entry.at)}`,local:true});
     }catch(e){ return false; }
-  };
-  const exportHistory=async()=>{
-    try{
-      recordHistory(histSourceRef.current,histNoteRef.current);
-      const entries=await window._hist.exportAll();
-      downloadJSON({app:"My Classes",kind:"history",exportedAt:new Date().toISOString(),entries},"myclasses-memory");
-      return true;
-    }catch(e){ return false; }
-  };
-  const clearHistory=async()=>{
-    try{ await window._hist.clear(); }catch(e){}
-    histLastRef.current=null; histLogRef.current=[];
-    recordHistory("start");
-    setHistVer(v=>v+1);
   };
 
   const doRestore=(e)=>{
@@ -2632,10 +2512,7 @@ function App(){
     const reader=new FileReader();
     reader.onload=(ev)=>{
       try{
-        let parsed=JSON.parse(ev.target.result);
-        // A downloaded memory file restores its newest version
-        if(parsed&&parsed.kind==="history"&&Array.isArray(parsed.entries)&&parsed.entries[0])parsed=parsed.entries[0].data;
-        if(!applyParsed(parsed,{source:"restore",local:true}))throw new Error();
+        if(!applyParsed(JSON.parse(ev.target.result),{source:"restore",local:true}))throw new Error();
         setRestoreMsg("✓ Restored!");
         setTimeout(()=>setRestoreMsg(""),3000);
       }catch{
@@ -2648,12 +2525,17 @@ function App(){
   };
 
   // ── Routing ──
+  // Computer-only: the app needs a folder to save into before anything else.
+  if(folderState!=="ready"){
+    return <FolderGate state={folderState} folderName={folderName} message={folderMsg}
+      onChoose={chooseFolder} onAllow={allowFolder} onBackup={doBackup}
+      installEvt={installEvt} onInstall={doInstall}/>;
+  }
   if(view==="history"){
     return(
       <div style={{minHeight:"100vh",background:BG,padding:"calc(34px + var(--safe-top)) 16px 40px"}}>
         <div className="page">
-          <HistoryView version={histVer} onBack={()=>setView("home")}
-            onRestore={restoreVersion} onExport={exportHistory} onClear={clearHistory}/>
+          <HistoryView items={histItems} folderName={folderName} onBack={()=>setView("home")} onRestore={restoreVersion}/>
         </div>
       </div>
     );
@@ -2889,18 +2771,6 @@ function App(){
           </div>
         </div>
 
-        {fileState==="reconnect"&&!bannerHidden&&(
-          <div style={{background:YSOFT,border:`1px solid ${YD}`,borderRadius:R.md,padding:"12px 14px",marginBottom:20,display:"flex",alignItems:"center",gap:12}}>
-            <Icon name="plug" size={20} color={YD}/>
-            <div style={{flex:1,minWidth:0}}>
-              <div style={{color:"#5a4a00",fontWeight:W.bold,fontSize:T.sub}}>Reconnect your save file</div>
-              <div style={{color:"#8a7400",fontSize:T.micro,marginTop:1}}>Tap to keep saving to {fileName||"your file"}</div>
-            </div>
-            <YBtn onClick={reconnectFile} style={{padding:"9px 14px",minHeight:40,fontSize:T.sub}}>Reconnect</YBtn>
-            <IconBtn onClick={()=>setBannerHidden(true)} label="Dismiss" style={{width:36,height:36,minWidth:36,background:"transparent",border:"none",color:"#8a7400"}}><Icon name="close" size={18}/></IconBtn>
-          </div>
-        )}
-
         <Lbl>Sections</Lbl>
         <div className="list2">
           {sections.map(c=>(
@@ -2969,89 +2839,25 @@ function App(){
             </div>
           </div>
 
-          {/* Account & sync across devices */}
+          {/* Data folder on this computer */}
           <div style={{background:BG3,border:`1px solid ${G2}`,borderRadius:R.md,padding:"14px 16px",marginBottom:16}}>
-            <div style={{color:TXT,fontWeight:W.semi,fontSize:T.title,marginBottom:2,display:"flex",alignItems:"center",gap:8}}><Icon name="cloud" size={18} color={G1}/> Account &amp; sync</div>
-            <div style={{color:G1,fontSize:12,marginBottom:12}}>Sign in to keep the same data on your computer and phone</div>
-            {!SYNC&&(
-              <div style={{color:G1,fontSize:13,lineHeight:1.5,background:BG2,border:`1px solid ${G2}`,borderRadius:10,padding:"11px 13px"}}>
-                Cloud sync isn't set up for this app yet. See <b>SYNC-SETUP.md</b> to connect a free account backend (a one-time setup), then reload the app.
-              </div>
-            )}
-            {SYNC&&!session&&(
-              <>
-                <Inp type="email" inputMode="email" autoCapitalize="none" autoCorrect="off" placeholder="Email" value={authEmail} onChange={e=>setAuthEmail(e.target.value)} style={{background:BG2,marginBottom:8}}/>
-                <Inp type="password" placeholder="Password" value={authPass} onChange={e=>setAuthPass(e.target.value)} style={{background:BG2,marginBottom:10}}/>
-                <div style={{display:"flex",gap:8}}>
-                  <YBtn onClick={()=>{ if(!authBusy&&authEmail&&authPass)signIn(); }} style={{flex:1,textAlign:"center",opacity:(authBusy||!authEmail||!authPass)?0.5:1}}>{authBusy?"…":"Sign in"}</YBtn>
-                  <OutBtn onClick={()=>{ if(!authBusy&&authEmail&&authPass)signUp(); }} style={{flex:1,textAlign:"center",opacity:(authBusy||!authEmail||!authPass)?0.5:1}}>Create account</OutBtn>
-                </div>
-                {authMsg&&<div style={{color:BAD,fontSize:12.5,marginTop:10,lineHeight:1.45}}>{authMsg}</div>}
-                <div style={{color:G1,fontSize:12,lineHeight:1.5,marginTop:10}}>Use the same email &amp; password on every device. Your latest changes then sync automatically.</div>
-              </>
-            )}
-            {SYNC&&session&&(
-              <>
-                <div style={{display:"flex",alignItems:"center",gap:8,fontSize:13.5,marginBottom:8}}>
-                  {syncState==="syncing"&&<span style={{color:PARTTX,fontWeight:W.semi}}>Syncing…</span>}
-                  {syncState==="synced"&&<span style={{color:GOOD,fontWeight:W.semi,display:"inline-flex",alignItems:"center",gap:6}}><Icon name="check" size={15} color={GOOD}/> Synced across your devices</span>}
-                  {syncState==="error"&&<span style={{color:BAD,fontWeight:W.semi}}>Sync error — will retry</span>}
-                  {syncState==="off"&&<span style={{color:G1,fontWeight:W.semi}}>Connected</span>}
-                </div>
-                <div style={{color:G1,fontSize:12.5,marginBottom:10}}>Signed in as <b style={{color:TXT}}>{session.user&&session.user.email}</b></div>
-                <div style={{display:"flex",gap:8}}>
-                  <OutBtn onClick={syncNow} style={{flex:1,textAlign:"center"}}>Sync now</OutBtn>
-                  <OutBtn onClick={signOut} style={{flex:1,textAlign:"center"}}>Sign out</OutBtn>
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* Auto-save to a file on this computer */}
-          <div style={{background:BG3,border:`1px solid ${G2}`,borderRadius:R.md,padding:"14px 16px",marginBottom:16}}>
-            <div style={{color:TXT,fontWeight:W.semi,fontSize:T.title,marginBottom:2,display:"flex",alignItems:"center",gap:8}}><Icon name="file" size={18} color={G1}/> Auto-save to a file</div>
-            <div style={{color:G1,fontSize:12,marginBottom:12}}>Save every change straight to a file on this computer</div>
-            {fileState==="unsupported"&&(
-              <div style={{color:G1,fontSize:13,lineHeight:1.5,background:BG2,border:`1px solid ${G2}`,borderRadius:10,padding:"11px 13px"}}>
-                This works in <b>Chrome</b> or <b>Edge</b> on a computer. On this browser/phone, your data still saves automatically in the app — use <b>Back up / Restore</b> below to move it around.
-              </div>
-            )}
-            {fileState==="off"&&(
-              <>
-                <YBtn onClick={linkFile} style={{width:"100%",textAlign:"center",marginBottom:10}}>Link a save file</YBtn>
-                <div style={{color:G1,fontSize:12,lineHeight:1.5,marginBottom:installEvt?12:0}}>Pick a file once (e.g. in Documents). After that every change writes to it automatically and the app loads from it when you open it.</div>
-                {installEvt&&(
-                  <div style={{background:YSOFT,border:`1px solid ${YD}`,borderRadius:10,padding:"11px 13px"}}>
-                    <div style={{fontSize:T.sub,color:"#5a4a00",lineHeight:1.5,marginBottom:9}}>Tip: <b>install the app</b> once, then link your file and choose <b>"allow on every visit"</b> — after that it opens and saves with no clicks.</div>
-                    <OutBtn onClick={doInstall} style={{width:"100%",textAlign:"center",background:BG2}}>Install app</OutBtn>
-                  </div>
-                )}
-              </>
-            )}
-            {fileState==="reconnect"&&(
-              <>
-                <div style={{color:"#5a4a00",fontSize:T.sub,lineHeight:1.5,marginBottom:10,background:YSOFT,border:`1px solid ${YD}`,borderRadius:R.sm,padding:"10px 12px"}}>Your file <b>{fileName||"my-classes.json"}</b> is linked. Tap below to reconnect it for this session.</div>
-                <YBtn onClick={reconnectFile} style={{width:"100%",textAlign:"center",marginBottom:8}}>Reconnect save file</YBtn>
-                <OutBtn onClick={unlinkFile} style={{width:"100%",textAlign:"center"}}>Unlink</OutBtn>
-              </>
-            )}
-            {fileState==="connected"&&(
-              <>
-                <div style={{display:"flex",alignItems:"center",gap:8,color:GOOD,fontWeight:W.semi,fontSize:T.sub,marginBottom:10}}>
-                  <Icon name="check" size={15} color={GOOD}/> Auto-saving to <span style={{color:TXT}}>{fileName||"my-classes.json"}</span>
-                </div>
-                <div style={{display:"flex",gap:8}}>
-                  <OutBtn onClick={saveNow} style={{flex:1,textAlign:"center"}}>Save now</OutBtn>
-                  <OutBtn onClick={unlinkFile} style={{flex:1,textAlign:"center"}}>Unlink</OutBtn>
-                </div>
-                {installEvt&&<OutBtn onClick={doInstall} style={{width:"100%",textAlign:"center",marginTop:8,background:BG2}}>Install app (for click-free opening)</OutBtn>}
-              </>
-            )}
+            <div style={{color:TXT,fontWeight:W.semi,fontSize:T.title,marginBottom:2,display:"flex",alignItems:"center",gap:8}}><Icon name="folder" size={18} color={G1}/> Your data folder</div>
+            <div style={{display:"flex",alignItems:"center",gap:8,color:GOOD,fontWeight:W.semi,fontSize:T.sub,margin:"8px 0 10px"}}>
+              <Icon name="check" size={15} color={GOOD}/> Saving every change to <span style={{color:TXT}}>{folderName}</span>
+            </div>
+            <div style={{background:BG2,border:`1px solid ${G2}`,borderRadius:10,padding:"10px 12px",fontSize:12.5,color:G1,lineHeight:1.6,marginBottom:10}}>
+              <div><b style={{color:TXT}}>data.json</b> — your current data</div>
+              <div><b style={{color:TXT}}>changes.txt</b> — every change, with date &amp; time</div>
+              <div><b style={{color:TXT}}>versions</b> — a full copy from each change</div>
+            </div>
+            <OutBtn onClick={chooseFolder} style={{width:"100%",textAlign:"center"}}>Use a different folder</OutBtn>
+            {folderMsg&&<div style={{color:BAD,fontSize:12.5,marginTop:8}}>{folderMsg}</div>}
+            {installEvt&&<OutBtn onClick={doInstall} style={{width:"100%",textAlign:"center",marginTop:8,background:BG2}}>Install app (opens with no clicks)</OutBtn>}
           </div>
 
           <button onClick={()=>{ setMenuOpen(false); setView("history"); }} style={{width:"100%",display:"flex",alignItems:"center",gap:12,background:YSOFT,border:`1px solid ${YD}`,borderRadius:R.md,color:TXT,padding:"13px 16px",cursor:"pointer",fontSize:T.body,fontWeight:W.semi,marginBottom:10,textAlign:"left"}}>
             <Icon name="clock" size={19} color={TXT}/>
-            <span style={{flex:1}}>Change history<span style={{display:"block",color:"#5a4a00",fontSize:12,fontWeight:W.med,marginTop:2}}>Every change is remembered on this device — see what changed and go back</span></span>
+            <span style={{flex:1}}>Change history<span style={{display:"block",color:"#5a4a00",fontSize:12,fontWeight:W.med,marginTop:2}}>See every change and go back to any moment</span></span>
             <Icon name="chevron" size={18} color={G1}/>
           </button>
           <button onClick={doBackup} style={{width:"100%",display:"flex",alignItems:"center",gap:12,background:BG3,border:`1px solid ${G2}`,borderRadius:R.md,color:TXT,padding:"15px 16px",cursor:"pointer",fontSize:T.body,fontWeight:W.semi,marginBottom:10}}>
@@ -3062,7 +2868,7 @@ function App(){
             <input type="file" accept=".json" onChange={doRestore} style={{display:"none"}}/>
           </label>
           {restoreMsg&&<div style={{color:restoreMsg.startsWith("✓")?GOOD:BAD,fontSize:T.body,fontWeight:W.semi,marginTop:12}}>{restoreMsg}</div>}
-          <div style={{color:G1,fontSize:T.sub,marginTop:16,lineHeight:1.55}}>Your records are saved automatically on this device. Every change is also kept in <b style={{color:TXT}}>Change history</b>. Back up regularly so nothing is lost if your browser data is cleared.</div>
+          <div style={{color:G1,fontSize:T.sub,marginTop:16,lineHeight:1.55}}>Everything is saved in your data folder. Copy that folder to a USB stick or cloud drive now and then, so a broken computer can't take your records with it.</div>
           <OutBtn onClick={()=>setMenuOpen(false)} style={{width:"100%",textAlign:"center",marginTop:18}}>Close</OutBtn>
         </Overlay>
       )}
