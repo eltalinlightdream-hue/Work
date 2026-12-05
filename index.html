@@ -200,6 +200,33 @@ const inRange=(dateISO,win)=>{ const d=new Date(dateISO+"T12:00:00"); return d>=
 const shortDate=(dateISO,lang="en")=>{ const d=new Date(dateISO+"T12:00:00"); return `${(lang==="uz"?MONTHS_UZ:MONTHS)[d.getMonth()].slice(0,3)} ${d.getDate()}`; };
 // Does this person still exist in any group across any month?
 const pidExists=(groups,pid)=>groups.some(g=>g.students.some(st=>(st.pid||st.id)===pid));
+// The calendar month before this one
+const prevMonthOf=(month,year)=>month===0?{month:11,year:year-1}:{month:month-1,year};
+// What a student still owed in one particular month. Found by persistent id across
+// every group of that month, since they may have moved group since. Returns null
+// when there is nothing to chase: no record that month (a student who joined
+// later), or a record with no fee set on it.
+function debtInMonth(groups,pid,month,year){
+  for(const g of groups){
+    if(g.month!==month||g.year!==year)continue;
+    const st=(g.students||[]).find(s=>(s.pid||s.id)===pid);
+    if(!st)continue;
+    const due=(st.payments||[]).reduce((a,p)=>a+(Number(p.amount)||0),0);
+    const paid=(st.payments||[]).filter(p=>p.paid).reduce((a,p)=>a+(Number(p.amount)||0),0);
+    if(due<=0)return null;
+    return {due,paid,left:Math.max(0,due-paid),groupName:g.name};
+  }
+  return null;
+}
+// Students of this group who still owe money for the month before the group's own
+// month, most owed first. [] when the previous month holds no data at all.
+function lastMonthDebtors(allGroups,group){
+  const {month,year}=prevMonthOf(group.month,group.year);
+  return (group.students||[]).map(st=>{
+    const d=debtInMonth(allGroups,st.pid||st.id,month,year);
+    return d&&d.left>0?{st,pid:st.pid||st.id,...d}:null;
+  }).filter(Boolean).sort((a,b)=>b.left-a.left);
+}
 // One entry per unique person (latest month wins), with their current group + payment status
 function rosterByPid(groups){
   const sorted=groups.slice().sort((a,b)=>a.year!==b.year?a.year-b.year:a.month-b.month);
@@ -824,7 +851,7 @@ function StudentPortfolioModal({name,info={},onSaveInfo,hw,onOpenReport,onClose}
 }
 
 // ── Group View ──
-function GroupView({group,monthLabel,onBack,onUpdate,portfolios={},onSavePortfolio,hwRateFor,onOpenStudentReport}){
+function GroupView({group,monthLabel,allGroups=[],onBack,onUpdate,portfolios={},onSavePortfolio,hwRateFor,onOpenStudentReport}){
   const[editSt,setEditSt]=useState(null);
   const[adding,setAdding]=useState(false);
   const[nm,setNm]=useState("");
@@ -834,6 +861,12 @@ function GroupView({group,monthLabel,onBack,onUpdate,portfolios={},onSavePortfol
   const totalDue=group.students.reduce((s,st)=>s+st.payments.reduce((a,p)=>a+(Number(p.amount)||0),0),0);
   const totalPaid=group.students.reduce((s,st)=>s+st.payments.filter(p=>p.paid).reduce((a,p)=>a+(Number(p.amount)||0),0),0);
   const pct=totalDue>0?Math.min(100,(totalPaid/totalDue)*100):0;
+  // Who still owes for the month before this one
+  const prevM=prevMonthOf(group.month,group.year);
+  const prevLabel=`${MONTHS[prevM.month]} ${prevM.year}`;
+  const debtors=useMemo(()=>lastMonthDebtors(allGroups,group),[allGroups,group]);
+  const debtTotal=debtors.reduce((a,d)=>a+d.left,0);
+  const owes=useMemo(()=>{const m={};debtors.forEach(d=>m[d.pid]=d);return m;},[debtors]);
   const saveSt=u=>{onUpdate({...group,students:group.students.map(s=>s.id===u.id?u:s)});setEditSt(null);};
   // Row toggle: settle (or un-settle) every payment record this student has, so a
   // fee split over two or three records is cleared in one tap.
@@ -863,6 +896,34 @@ function GroupView({group,monthLabel,onBack,onUpdate,portfolios={},onSavePortfol
         </div>
         <div style={{color:G3,fontSize:T.label,fontWeight:W.semi,marginTop:7,textAlign:"right"}}>{Math.round(pct)}% collected</div>
       </div>
+      {/* Who still owes for the month before this one */}
+      {debtors.length>0&&(
+        <div style={{background:BG2,border:`1px solid ${G2}`,borderLeft:`3px solid ${PART}`,borderRadius:R.md,padding:"14px 16px",marginBottom:20,boxShadow:SH1}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",gap:10,marginBottom:4}}>
+            <div style={{color:TXT,fontWeight:W.semi,fontSize:T.title,display:"flex",alignItems:"center",gap:8,minWidth:0}}>
+              <Icon name="wallet" size={17} color={PARTTX}/> Didn't pay for {prevLabel}
+            </div>
+            <div style={{color:PARTTX,fontWeight:W.semi,fontSize:T.sub,flexShrink:0}}>{fmt(debtTotal)}</div>
+          </div>
+          <div style={{color:G1,fontSize:T.label,fontWeight:W.med,marginBottom:10}}>
+            {debtors.length} of {group.students.length} student{group.students.length!==1?"s":""} · tap a name to open their records
+          </div>
+          <div style={{display:"flex",flexDirection:"column",gap:6}}>
+            {debtors.map(d=>(
+              <div key={d.pid} onClick={()=>setEditSt(d.st)} className="tap"
+                style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,background:BG3,borderRadius:R.sm,padding:"9px 12px",cursor:"pointer"}}>
+                <span style={{color:TXT,fontWeight:W.med,fontSize:T.sub,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",minWidth:0}}>
+                  {d.st.name||"Unnamed"}
+                  {d.groupName!==group.name&&<span style={{color:G3,fontWeight:W.reg}}> · was in {d.groupName}</span>}
+                </span>
+                <span style={{color:PARTTX,fontWeight:W.semi,fontSize:T.sub,flexShrink:0}}>
+                  {d.paid>0?`${fmt(d.left)} left`:fmt(d.left)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
         <span style={{color:TXT,fontWeight:W.semi,fontSize:T.title}}>Students</span>
         <span style={{color:G1,fontSize:T.sub,fontWeight:W.med}}>{group.students.length}</span>
@@ -875,8 +936,13 @@ function GroupView({group,monthLabel,onBack,onUpdate,portfolios={},onSavePortfol
           const full=due>0&&paid>=due;
           return(
             <div key={st.id} onClick={()=>setEditSt(st)} className="tap" style={{background:BG2,border:`1px solid ${G2}`,borderRadius:R.md,padding:"11px 13px",display:"flex",alignItems:"center",gap:11,boxShadow:SH1,cursor:"pointer"}}>
-              <div style={{width:40,height:40,borderRadius:R.sm,background:BG3,display:"flex",alignItems:"center",justifyContent:"center",color:G1,fontWeight:W.semi,fontSize:T.body,flexShrink:0}}>
-                {(st.name||"?").charAt(0).toUpperCase()}
+              <div style={{position:"relative",flexShrink:0}} title={owes[st.pid||st.id]?`Didn't pay for ${prevLabel} — ${fmt(owes[st.pid||st.id].left)} left`:undefined}>
+                <div style={{width:40,height:40,borderRadius:R.sm,background:BG3,display:"flex",alignItems:"center",justifyContent:"center",color:G1,fontWeight:W.semi,fontSize:T.body}}>
+                  {(st.name||"?").charAt(0).toUpperCase()}
+                </div>
+                {owes[st.pid||st.id]&&(
+                  <span aria-label={`Didn't pay for ${prevLabel}`} style={{position:"absolute",top:-3,right:-3,width:12,height:12,borderRadius:"50%",background:PART,border:`2px solid ${BG2}`}}/>
+                )}
               </div>
               <div style={{flex:1,minWidth:0}}>
                 <div style={{color:TXT,fontWeight:W.semi,fontSize:T.body,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{st.name||"Unnamed"}</div>
@@ -980,12 +1046,19 @@ function MonthView({monthIdx,year,groups,onBack,onSelectGroup,onUpdateGroup,onDe
           const due=g.students.reduce((s,st)=>s+st.payments.reduce((a,p)=>a+(Number(p.amount)||0),0),0);
           const paid=g.students.reduce((s,st)=>s+st.payments.filter(p=>p.paid).reduce((a,p)=>a+(Number(p.amount)||0),0),0);
           const pct=due>0?Math.min(100,(paid/due)*100):0;
+          const owing=lastMonthDebtors(allGroups||groups,g);
           return(
             <div key={g.id} onClick={()=>onSelectGroup(g.id)} className="tap" style={{background:BG2,border:`1px solid ${G2}`,borderRadius:R.md,padding:"14px 16px",cursor:"pointer",boxShadow:SH1}}>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10}}>
                 <div style={{minWidth:0}}>
                   <div style={{color:TXT,fontWeight:W.semi,fontSize:T.title,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{g.name}</div>
                   <div style={{color:G1,fontSize:T.sub,marginTop:2,fontWeight:W.med}}>{g.students.length} student{g.students.length!==1?"s":""} · {Math.round(pct)}% collected</div>
+                  {owing.length>0&&(
+                    <div style={{color:PARTTX,fontSize:T.label,marginTop:3,fontWeight:W.semi,display:"flex",alignItems:"center",gap:5}}>
+                      <span style={{width:7,height:7,borderRadius:"50%",background:PART,flexShrink:0}}/>
+                      {owing.length} didn't pay for {MONTHS[prevMonthOf(g.month,g.year).month].slice(0,3)}
+                    </div>
+                  )}
                 </div>
                 <div style={{display:"flex",alignItems:"center",gap:4,flexShrink:0}}>
                   <IconBtn onClick={e=>{e.stopPropagation();setMenuGrp(g);}} label="More options" style={{width:38,height:38,minWidth:38,background:"transparent",border:"none"}}><Icon name="more" size={19} color={G1}/></IconBtn>
@@ -2234,7 +2307,7 @@ function App(){
     return(
       <div style={{minHeight:"100vh",background:BG,padding:"calc(34px + var(--safe-top)) 16px 40px"}}>
         <div className="page">
-          <GroupView group={grp} monthLabel={`${MONTHS[grp.month]} ${grp.year}`}
+          <GroupView group={grp} monthLabel={`${MONTHS[grp.month]} ${grp.year}`} allGroups={groups}
             onBack={()=>setView("month")} onUpdate={g=>{updGroup(g);}}
             portfolios={portfolios} onSavePortfolio={savePortfolio}
             hwRateFor={(pid)=>personRate(groups,performance,pid,rangeWindow("6mo",refDateFor(grp.month,grp.year)))}
