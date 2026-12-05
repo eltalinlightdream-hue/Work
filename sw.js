@@ -1,4 +1,4 @@
-const CACHE = "myclasses-v6";
+const CACHE = "myclasses-v7";
 
 self.addEventListener("install", e => {
   e.waitUntil(self.skipWaiting());
